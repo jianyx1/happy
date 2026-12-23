@@ -1,0 +1,78 @@
+name: Verify Happy PR 2084 on Windows
+on:
+  push:
+    branches:
+      - verify/pr-2084-windows-20261223
+permissions:
+  contents: read
+jobs:
+  doctor-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 47e12e2a1927eee9a3c647bd241f89984f5bfd2c
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install CLI and wire dependencies
+        run: pnpm --filter happy... install --frozen-lockfile
+      - name: Build and run the focused regression
+        run: |
+          pnpm --filter @slopus/happy-wire --fail-if-no-match build
+          pnpm --filter happy --fail-if-no-match build
+          pnpm --filter happy exec vitest run --project unit src/daemon/doctor.test.ts
+      - name: Check native Windows CIM process discovery through the built CLI
+        shell: pwsh
+        run: |
+          @'
+          import assert from 'node:assert/strict';
+          import { spawn, spawnSync } from 'node:child_process';
+          import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { dirname, join, resolve } from 'node:path';
+
+          assert.equal(process.platform, 'win32');
+          const root = mkdtempSync(join(tmpdir(), 'happy doctor native '));
+          const children = [];
+          const hold = (relative, args) => {
+            const entrypoint = join(root, relative);
+            mkdirSync(dirname(entrypoint), { recursive: true });
+            writeFileSync(entrypoint, 'setInterval(() => {}, 1000);');
+            const child = spawn(process.execPath, [entrypoint, ...args], { windowsHide: true, stdio: 'ignore' });
+            children.push(child);
+            return child;
+          };
+          try {
+            const daemon = hold('node_modules/happy-coder/dist/index.mjs', ['daemon', 'start-sync']);
+            const session = hold('node_modules/happy/dist/index.mjs', ['--started-by', 'daemon']);
+            const unrelated = hold('node_modules/unrelated/dist/index.mjs', ['daemon', 'start-sync']);
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            for (const child of [daemon, session, unrelated]) assert.equal(child.exitCode, null);
+            const run = spawnSync(process.execPath, [resolve('packages/happy-cli/dist/index.mjs'), 'doctor'], {
+              encoding: 'utf8',
+              timeout: 45000,
+              env: { ...process.env, HAPPY_HOME_DIR: join(root, 'home'), HAPPY_SERVER_URL: 'http://127.0.0.1:9', FORCE_COLOR: '0' },
+            });
+            assert.ifError(run.error);
+            assert.equal(run.status, 0, run.stderr);
+            const output = run.stdout.replace(/\r\n/g, '\n');
+            const blocks = output.split(/\n\s*\n/);
+            assert(blocks.some(block => block.includes('Daemon:') && block.includes('PID ' + daemon.pid + ':')), output);
+            assert(blocks.some(block => block.includes('Daemon-Spawned Sessions:') && block.includes('PID ' + session.pid + ':')), output);
+            assert(!output.includes('PID ' + unrelated.pid + ':'), output);
+            console.log('Native Windows CIM discovered both live Happy-shaped subprocesses and excluded the unrelated one.');
+            console.log(blocks.filter(block => block.includes('PID ' + daemon.pid + ':') || block.includes('PID ' + session.pid + ':')).join('\n\n'));
+          } finally {
+            await Promise.all(children.map(child => new Promise(resolve => {
+              if (child.exitCode !== null) return resolve();
+              child.once('exit', resolve);
+              child.kill();
+            })));
+            rmSync(root, { recursive: true, force: true });
+          }
+          '@ | Set-Content -Encoding utf8 .verify-happy-doctor.mjs
+          node .verify-happy-doctor.mjs
